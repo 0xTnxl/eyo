@@ -17,6 +17,10 @@ import android.os.Looper
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import java.text.SimpleDateFormat
+import java.util.ArrayDeque
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.Executors
 
 /**
@@ -43,11 +47,15 @@ class Acr122uPlugin(private val context: Context, messenger: BinaryMessenger) :
         private const val RDR_TO_PC_DATA_BLOCK = 0x80
         private const val RDR_TO_PC_SLOT_STATUS = 0x81
         private const val RDR_TO_PC_ESCAPE = 0x83
+        private val ANTENNA_ON = byteArrayOf(
+            0xFF.toByte(), 0, 0, 0, 4, 0xD4.toByte(), 0x32, 1, 1
+        )
     }
 
     /** [code] is surfaced to Dart as the PlatformException code. */
     private class ReaderException(val code: String, message: String) : Exception(message)
 
+    private val channel = MethodChannel(messenger, CHANNEL)
     private val usb = context.getSystemService(Context.USB_SERVICE) as UsbManager
     private val io = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
@@ -59,24 +67,81 @@ class Acr122uPlugin(private val context: Context, messenger: BinaryMessenger) :
     private var pendingPermission: MethodChannel.Result? = null
     private var useEscape = false
 
+    // In-memory ring buffer shown in the app (Reader test screen).
+    private val logLines = ArrayDeque<String>()
+    private val timeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+
+    private fun log(line: String) {
+        synchronized(logLines) {
+            logLines.addLast("${timeFmt.format(Date())} $line")
+            while (logLines.size > 600) logLines.removeFirst()
+        }
+        android.util.Log.d("EyoAcr122u", line)
+    }
+
+    private fun hex(b: ByteArray, len: Int = b.size): String =
+        (0 until len).joinToString(" ") { "%02X".format(b[it].toInt() and 0xFF) }
+
+    /** Hex for the log. The MIFARE key in Load Authentication Keys (FF 82) is masked. */
+    private fun hexForLog(payload: ByteArray): String =
+        if (payload.size >= 11 && payload[0] == 0xFF.toByte() && payload[1] == 0x82.toByte()) {
+            hex(payload, 5) + " <key hidden>"
+        } else hex(payload)
+
     private val permissionReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context, intent: Intent) {
             if (intent.action != ACTION_PERMISSION) return
             val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+            log("USB permission result: ${if (granted) "granted" else "denied"}")
             pendingPermission?.success(granted)
             pendingPermission = null
         }
     }
 
+    private val usbEventReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context, intent: Intent) {
+            val dev: UsbDevice? = if (Build.VERSION.SDK_INT >= 33) {
+                intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+            }
+            if (dev != null && !(dev.vendorId == VENDOR_ID && dev.productId == PRODUCT_ID)) return
+            when (intent.action) {
+                UsbManager.ACTION_USB_DEVICE_ATTACHED -> notifyAttached()
+                UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                    log("USB device detached")
+                    // Drop the handle on the IO thread so an in-flight transfer is not raced.
+                    io.execute { close() }
+                    main.post { channel.invokeMethod("usbDetached", null) }
+                }
+            }
+        }
+    }
+
     init {
-        MethodChannel(messenger, CHANNEL).setMethodCallHandler(this)
+        channel.setMethodCallHandler(this)
         val filter = IntentFilter(ACTION_PERMISSION)
+        val usbFilter = IntentFilter().apply {
+            addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+            addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+        }
         if (Build.VERSION.SDK_INT >= 33) {
             context.registerReceiver(permissionReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            // These are protected system broadcasts, only the system can send them.
+            context.registerReceiver(usbEventReceiver, usbFilter, Context.RECEIVER_EXPORTED)
         } else {
             @Suppress("UnspecifiedRegisterReceiverFlag")
             context.registerReceiver(permissionReceiver, filter)
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            context.registerReceiver(usbEventReceiver, usbFilter)
         }
+    }
+
+    /** Tells Dart a reader is plugged in. Also called by MainActivity for the launch intent. */
+    fun notifyAttached() {
+        log("USB device attached")
+        main.post { channel.invokeMethod("usbAttached", null) }
     }
 
     private fun findDevice(): UsbDevice? =
@@ -100,6 +165,12 @@ class Acr122uPlugin(private val context: Context, messenger: BinaryMessenger) :
                 result.success(list)
             }
             "requestPermission" -> requestPermission(result)
+            "getLog" -> result.success(synchronized(logLines) { logLines.joinToString("\n") })
+            "clearLog" -> {
+                synchronized(logLines) { logLines.clear() }
+                result.success(true)
+            }
+            "diagnose" -> async(result) { diagnose() }
             "firmware" -> async(result) {
                 val resp = ccid(
                     PC_TO_RDR_ESCAPE, RDR_TO_PC_ESCAPE,
@@ -151,6 +222,7 @@ class Acr122uPlugin(private val context: Context, messenger: BinaryMessenger) :
     private fun requestPermission(result: MethodChannel.Result) {
         val device = findDevice()
         if (device == null) {
+            log("requestPermission: ACR122U (072F:2200) not found")
             result.error("no_reader", "ACR122U not connected", null)
             return
         }
@@ -158,6 +230,7 @@ class Acr122uPlugin(private val context: Context, messenger: BinaryMessenger) :
             result.success(true)
             return
         }
+        log("requestPermission: asking Android for USB permission")
         pendingPermission?.success(false)
         pendingPermission = result
         // USB permission results need extras added by the system, so the intent must be mutable
@@ -177,90 +250,117 @@ class Acr122uPlugin(private val context: Context, messenger: BinaryMessenger) :
                 main.post { result.success(value) }
             } catch (e: Exception) {
                 val code = (e as? ReaderException)?.code ?: "reader_error"
-                main.post { result.error(code, e.message ?: "Reader error", null) }
+                val msg = e.message ?: e.javaClass.simpleName
+                log("ERROR [$code] $msg")
+                main.post { result.error(code, msg, null) }
             }
         }
     }
 
+    @Synchronized
     private fun open() {
         if (connection != null) return
-        val device = findDevice() ?: throw IllegalStateException("ACR122U not connected")
-        if (!usb.hasPermission(device)) throw IllegalStateException("USB permission not granted")
+        val device = findDevice()
+            ?: throw ReaderException("no_reader", "ACR122U not connected")
+        if (!usb.hasPermission(device)) {
+            throw ReaderException("no_permission", "USB permission not granted for the ACR122U")
+        }
+        log("open: ${device.deviceName} interfaces=${device.interfaceCount}")
         var chosen: UsbInterface? = null
         var inEp: UsbEndpoint? = null
         var outEp: UsbEndpoint? = null
         for (i in 0 until device.interfaceCount) {
             val itf = device.getInterface(i)
+            log("  interface #${itf.id} class=0x%02X sub=0x%02X endpoints=${itf.endpointCount}"
+                .format(itf.interfaceClass, itf.interfaceSubclass))
             var bi: UsbEndpoint? = null
             var bo: UsbEndpoint? = null
             for (e in 0 until itf.endpointCount) {
                 val ep = itf.getEndpoint(e)
+                log("    endpoint 0x%02X type=${ep.type} dir=${if (ep.direction == UsbConstants.USB_DIR_IN) "IN" else "OUT"} maxPacket=${ep.maxPacketSize}"
+                    .format(ep.address))
                 if (ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK) {
                     if (ep.direction == UsbConstants.USB_DIR_IN) bi = ep else bo = ep
                 }
             }
-            if (bi != null && bo != null) {
-                chosen = itf; inEp = bi; outEp = bo; break
+            // Prefer the smart card (CCID, class 0x0B) interface.
+            if (bi != null && bo != null && (chosen == null || itf.interfaceClass == 0x0B)) {
+                chosen = itf; inEp = bi; outEp = bo
             }
         }
-        if (chosen == null) throw IllegalStateException("No bulk endpoints on reader")
-        val conn = usb.openDevice(device) ?: throw IllegalStateException("Cannot open reader")
-        if (!conn.claimInterface(chosen, true)) {
-            conn.close()
-            throw IllegalStateException("Cannot claim reader interface")
+        if (chosen == null) {
+            throw ReaderException("no_endpoints", "No bulk in/out endpoints on the reader")
         }
+        val conn = usb.openDevice(device)
+            ?: throw ReaderException("open_failed", "Android refused to open the reader (openDevice returned null)")
+        if (!conn.claimInterface(chosen, true)) {
+            log("claimInterface #${chosen.id}: FAILED")
+            conn.close()
+            throw ReaderException("claim_failed", "Cannot claim reader interface #${chosen.id} (in use by another app?)")
+        }
+        log("claimInterface #${chosen.id}: ok")
         connection = conn; iface = chosen; bulkIn = inEp; bulkOut = outEp
+        drainStale(conn, inEp!!)
+        initializeReader()
     }
 
+    /** Discards any response left over from an earlier session so sequences stay in step. */
+    private fun drainStale(conn: UsbDeviceConnection, ep: UsbEndpoint) {
+        val buf = ByteArray(512)
+        var drained = 0
+        while (drained < 8) {
+            val n = conn.bulkTransfer(ep, buf, buf.size, 50)
+            if (n <= 0) break
+            log("drained stale data: ${hex(buf, n)}")
+            drained++
+        }
+    }
+
+    /**
+     * Reader start-up: firmware, PICC parameter, RF antenna on, brief green LED flash.
+     * Per API-ACR122U-2.04 section 7 the reader polls for tags on its own, but the antenna
+     * can be switched off, so it is switched on explicitly. Failures are warnings only.
+     */
+    private fun initializeReader() {
+        run {
+            fun step(name: String, apdu: ByteArray) {
+                try {
+                    val r = exchange(PC_TO_RDR_ESCAPE, RDR_TO_PC_ESCAPE, apdu).data
+                    log("init $name: ${hex(r)}")
+                } catch (e: Exception) {
+                    log("WARN init $name failed: ${e.message}")
+                }
+            }
+            step("firmware", byteArrayOf(0xFF.toByte(), 0, 0x48, 0, 0))
+            step("picc-parameter", byteArrayOf(0xFF.toByte(), 0, 0x50, 0, 0))
+            step("antenna-on", ANTENNA_ON)
+            step("led-green", ledCommand(0x0E))
+            try { Thread.sleep(250) } catch (_: InterruptedException) {}
+            step("led-idle", ledCommand(0x0D))
+        }
+    }
+
+    /** FF 00 40 <state> 04 T1 T2 repeat buzzer (manual section 6.2). */
+    private fun ledCommand(state: Int) =
+        byteArrayOf(0xFF.toByte(), 0, 0x40, state.toByte(), 4, 0, 0, 0, 0)
+
+    @Synchronized
     private fun close() {
-        iface?.let { connection?.releaseInterface(it) }
-        connection?.close()
+        try { iface?.let { connection?.releaseInterface(it) } } catch (_: Exception) {}
+        try { connection?.close() } catch (_: Exception) {}
+        if (connection != null) log("closed reader connection")
         connection = null; iface = null; bulkIn = null; bulkOut = null
+        useEscape = false
     }
 
     private class CcidResponse(val iccStatus: Int, val data: ByteArray)
 
-    /** One CCID request/response round trip on slot 0. */
+    /** Opens the reader if needed, then one CCID round trip. Any failure other than no_card resets it. */
     @Synchronized
     private fun ccid(msgType: Int, respType: Int, payload: ByteArray = ByteArray(0)): CcidResponse {
         try {
             open()
-            val conn = connection!!
-            val msg = ByteArray(10 + payload.size)
-            msg[0] = msgType.toByte()
-            // dwLength, little endian (bytes 1..4). Byte 5 is the slot, byte 6 the sequence.
-            msg[1] = (payload.size and 0xFF).toByte()
-            msg[2] = ((payload.size shr 8) and 0xFF).toByte()
-            val s = (seq++ and 0xFF).toByte()
-            msg[6] = s
-            System.arraycopy(payload, 0, msg, 10, payload.size)
-            val sent = conn.bulkTransfer(bulkOut, msg, msg.size, TIMEOUT_MS)
-            if (sent < 0) throw ReaderException("usb_io", "USB write to the reader failed")
-            val buf = ByteArray(300)
-            repeat(6) {
-                val n = conn.bulkTransfer(bulkIn, buf, buf.size, TIMEOUT_MS)
-                if (n < 10) throw ReaderException("usb_io", "USB read from the reader failed or timed out")
-                if (buf[6] != s) return@repeat
-                val status = buf[7].toInt() and 0xFF
-                val cmdStatus = (status shr 6) and 3
-                val icc = status and 3
-                if (cmdStatus == 2) return@repeat // time extension, wait for the real answer
-                val type = buf[0].toInt() and 0xFF
-                if (cmdStatus == 1) {
-                    if (icc == 2) throw ReaderException("no_card", "No card on reader")
-                    throw ReaderException(
-                        "ccid_failed",
-                        "Reader rejected command 0x%02X (bStatus=%02X bError=%02X)"
-                            .format(msgType, status, buf[8].toInt() and 0xFF)
-                    )
-                }
-                if (type != respType) {
-                    throw ReaderException("usb_io", "Unexpected CCID response type 0x%02X".format(type))
-                }
-                val len = (buf[1].toInt() and 0xFF) or ((buf[2].toInt() and 0xFF) shl 8)
-                return CcidResponse(icc, buf.copyOfRange(10, 10 + minOf(len, n - 10)))
-            }
-            throw ReaderException("usb_io", "No response from reader")
+            return exchange(msgType, respType, payload)
         } catch (e: ReaderException) {
             // A missing card is a normal outcome, keep the connection. Anything else resets it.
             if (e.code != "no_card") close()
@@ -269,6 +369,123 @@ class Acr122uPlugin(private val context: Context, messenger: BinaryMessenger) :
             close()
             throw e
         }
+    }
+
+    /** One CCID request/response round trip on slot 0 over the open connection. */
+    private fun exchange(msgType: Int, respType: Int, payload: ByteArray): CcidResponse {
+        val conn = connection ?: throw ReaderException("not_open", "Reader is not open")
+        val msg = ByteArray(10 + payload.size)
+        msg[0] = msgType.toByte()
+        // dwLength, little endian (bytes 1..4). Byte 5 is the slot, byte 6 the sequence.
+        msg[1] = (payload.size and 0xFF).toByte()
+        msg[2] = ((payload.size shr 8) and 0xFF).toByte()
+        val s = (seq++ and 0xFF).toByte()
+        msg[6] = s
+        System.arraycopy(payload, 0, msg, 10, payload.size)
+        log("TX 0x%02X seq=%d: %s".format(msgType, s.toInt() and 0xFF, hex(msg, 10) +
+            (if (payload.isEmpty()) "" else " | " + hexForLog(payload))))
+        val sent = conn.bulkTransfer(bulkOut, msg, msg.size, TIMEOUT_MS)
+        if (sent < 0) throw ReaderException("usb_io", "USB write to the reader failed (bulkTransfer returned $sent)")
+        // Large enough for a full CCID message (10 byte header + 271 data) and a whole packet.
+        val buf = ByteArray(maxOf(512, bulkIn?.maxPacketSize ?: 0))
+        repeat(6) {
+            val n = conn.bulkTransfer(bulkIn, buf, buf.size, TIMEOUT_MS)
+            if (n < 10) {
+                log("RX short or timeout (n=$n)")
+                throw ReaderException("usb_io", "USB read from the reader failed or timed out (n=$n)")
+            }
+            log("RX: ${hex(buf, n)}")
+            if (buf[6] != s) return@repeat
+            val status = buf[7].toInt() and 0xFF
+            val cmdStatus = (status shr 6) and 3
+            val icc = status and 3
+            if (cmdStatus == 2) return@repeat // time extension, wait for the real answer
+            val type = buf[0].toInt() and 0xFF
+            if (cmdStatus == 1) {
+                if (icc == 2) throw ReaderException("no_card", "No card on reader")
+                throw ReaderException(
+                    "ccid_failed",
+                    "Reader rejected command 0x%02X (bStatus=%02X bError=%02X)"
+                        .format(msgType, status, buf[8].toInt() and 0xFF)
+                )
+            }
+            if (type != respType) {
+                throw ReaderException("usb_io", "Unexpected CCID response type 0x%02X".format(type))
+            }
+            val len = (buf[1].toInt() and 0xFF) or ((buf[2].toInt() and 0xFF) shl 8)
+            return CcidResponse(icc, buf.copyOfRange(10, 10 + minOf(len, n - 10)))
+        }
+        throw ReaderException("usb_io", "No response from reader")
+    }
+
+    /** Step by step self test. Each map has step, ok, message. */
+    private fun diagnose(): List<Map<String, Any>> {
+        val out = ArrayList<Map<String, Any>>()
+        fun add(step: String, ok: Boolean, msg: String) {
+            log("diagnose $step: ${if (ok) "OK" else "FAIL"} $msg")
+            out.add(mapOf("step" to step, "ok" to ok, "message" to msg))
+        }
+        log("--- diagnose start ---")
+        val device = findDevice()
+        if (device == null) {
+            add("device found", false, "No USB device 072F:2200. Check the OTG adapter and cable.")
+            return out
+        }
+        add("device found", true, "${device.productName ?: "ACR122U"} at ${device.deviceName}, ${device.interfaceCount} interface(s)")
+        if (!usb.hasPermission(device)) {
+            add("permission", false, "USB permission not granted. Use Request USB permission.")
+            return out
+        }
+        add("permission", true, "granted")
+        synchronized(this) {
+            close() // start from a clean state so open and claim really run
+            try {
+                open()
+                add("open", true, "device opened")
+                add("claim interface", true, "interface #${iface?.id} claimed, bulk IN 0x%02X OUT 0x%02X"
+                    .format(bulkIn?.address ?: 0, bulkOut?.address ?: 0))
+            } catch (e: Exception) {
+                val code = (e as? ReaderException)?.code ?: "reader_error"
+                add(if (code == "claim_failed") "claim interface" else "open", false, "[$code] ${e.message}")
+                close()
+                return out
+            }
+        }
+        try {
+            val fw = ccid(PC_TO_RDR_ESCAPE, RDR_TO_PC_ESCAPE, byteArrayOf(0xFF.toByte(), 0, 0x48, 0, 0)).data
+            add("firmware", true, String(fw, Charsets.US_ASCII).trim())
+        } catch (e: Exception) {
+            add("firmware", false, e.message ?: "failed")
+        }
+        try {
+            val st = ccid(PC_TO_RDR_SLOT_STATUS, RDR_TO_PC_SLOT_STATUS)
+            val text = when (st.iccStatus) {
+                0 -> "card present and active"
+                1 -> "card present, not powered"
+                else -> "no card on the reader"
+            }
+            add("slot status", true, text)
+            if (st.iccStatus == 2) {
+                add("power on", true, "skipped, place a card on the reader and run again")
+            } else {
+                try {
+                    val atr = ccid(PC_TO_RDR_POWER_ON, RDR_TO_PC_DATA_BLOCK).data
+                    add("power on", true, "ATR ${hex(atr)}")
+                } catch (e: Exception) {
+                    add("power on", false, e.message ?: "failed")
+                }
+            }
+        } catch (e: Exception) {
+            add("slot status", false, e.message ?: "failed")
+        }
+        try {
+            val r = ccid(PC_TO_RDR_ESCAPE, RDR_TO_PC_ESCAPE, ANTENNA_ON).data
+            val ok = r.size >= 2 && r[r.size - 2] == 0x90.toByte() && r[r.size - 1] == 0.toByte()
+            add("antenna", ok, "RF antenna on command answered ${hex(r)}" + if (ok) "" else " (expected ... 90 00)")
+        } catch (e: Exception) {
+            add("antenna", false, e.message ?: "failed")
+        }
+        return out
     }
 
     /** True when a card is on the reader and has been powered on (ATR received). */
@@ -327,6 +544,7 @@ class Acr122uPlugin(private val context: Context, messenger: BinaryMessenger) :
 
     fun dispose() {
         try { context.unregisterReceiver(permissionReceiver) } catch (_: Exception) {}
+        try { context.unregisterReceiver(usbEventReceiver) } catch (_: Exception) {}
         close()
         io.shutdown()
     }

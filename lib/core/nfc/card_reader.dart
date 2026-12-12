@@ -1,10 +1,13 @@
 import 'dart:typed_data';
 
 class CardReaderException implements Exception {
-  CardReaderException(this.message);
+  CardReaderException(this.message, {this.code});
   final String message;
+
+  /// Native error code (for example usb_io, claim_failed), if any.
+  final String? code;
   @override
-  String toString() => message;
+  String toString() => code == null ? message : '$message [$code]';
 }
 
 class CardTap {

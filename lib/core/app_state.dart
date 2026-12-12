@@ -130,6 +130,14 @@ class AppState extends ChangeNotifier {
   bool ready = false;
   bool demoMode = true;
   ReaderKind readerKind = ReaderKind.phone;
+
+  /// When true (default) the USB reader is used whenever the ACR122U is
+  /// attached and the phone NFC reader otherwise. The Profile screen can pin
+  /// a reader by hand, which turns this off.
+  bool readerAuto = true;
+
+  /// Reader selection decisions, newest last. Shown on the Reader test screen.
+  final List<String> readerLog = [];
   String? token;
   PinRecord? appPin;
   final Map<String, PinRecord> cardPins = {};
@@ -156,6 +164,39 @@ class AppState extends ChangeNotifier {
   CardReader get reader =>
       readerKind == ReaderKind.usb ? usbReader : phoneReader;
 
+  void logReader(String line) {
+    final t = DateTime.now().toIso8601String().substring(11, 23);
+    readerLog.add('$t $line');
+    if (readerLog.length > 200) readerLog.removeAt(0);
+  }
+
+  /// Picks the USB reader when the dongle is attached, phone NFC otherwise.
+  /// Does nothing when the user pinned a reader. Call on start, on resume, on
+  /// USB attach/detach and when a screen that reads cards opens.
+  Future<void> refreshReader(String why) async {
+    if (!readerAuto) {
+      logReader('[$why] reader pinned to ${readerKind.name}, no auto-select');
+      return;
+    }
+    bool usbPresent;
+    try {
+      usbPresent = await usbReader.isAvailable();
+    } catch (e) {
+      logReader('[$why] USB check failed: $e');
+      usbPresent = false;
+    }
+    final next = usbPresent ? ReaderKind.usb : ReaderKind.phone;
+    logReader(
+      '[$why] ACR122U ${usbPresent ? 'attached' : 'not found'} -> '
+      '${next == ReaderKind.usb ? 'USB reader' : 'phone NFC'}'
+      '${next == readerKind ? '' : ' (changed)'}',
+    );
+    if (next != readerKind) {
+      readerKind = next;
+      notifyListeners();
+    }
+  }
+
   bool get loggedIn => demoMode ? user.isNotEmpty : token != null;
   int get offlineMinor => demoMode ? ledger.totalBalance : remoteOfflineMinor;
   String get displayName {
@@ -167,6 +208,7 @@ class AppState extends ChangeNotifier {
   Future<void> init() async {
     _prefs = await SharedPreferences.getInstance();
     demoMode = _prefs.getBool('demo') ?? true;
+    readerAuto = _prefs.getBool('readerAuto') ?? true;
     readerKind = (_prefs.getString('reader') == 'usb')
         ? ReaderKind.usb
         : ReaderKind.phone;
@@ -195,8 +237,13 @@ class AppState extends ChangeNotifier {
       token = null;
     }
     api.token = token;
+    final usb = usbReader;
+    if (usb is UsbAcr122uReader) {
+      usb.listenForUsbEvents((e) => refreshReader(e));
+    }
     ready = true;
     notifyListeners();
+    await refreshReader('start');
   }
 
   Map<String, dynamic> _decodeMap(String? s) {
@@ -222,6 +269,7 @@ class AppState extends ChangeNotifier {
   Future<void> _persist() async {
     await _prefs.setBool('demo', demoMode);
     await _prefs.setString('reader', readerKind.name);
+    await _prefs.setBool('readerAuto', readerAuto);
     await _prefs.setInt('walletMinor', walletMinor);
     await _prefs.setString('user', jsonEncode(user));
     await _prefs.setString('ledger', jsonEncode(ledger.toJson()));
@@ -249,7 +297,15 @@ class AppState extends ChangeNotifier {
 
   Future<void> setReader(ReaderKind k) async {
     readerKind = k;
+    readerAuto = false;
+    logReader('user pinned reader to ${k.name}');
     await _changed();
+  }
+
+  Future<void> setReaderAuto() async {
+    readerAuto = true;
+    await _changed();
+    await refreshReader('auto selected');
   }
 
   // PIN (local, set at first launch). Salted PBKDF2 with attempt lockout.

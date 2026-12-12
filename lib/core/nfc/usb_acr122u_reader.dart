@@ -16,6 +16,20 @@ class UsbAcr122uReader implements CardReader {
   }) : _ch = channel ?? const MethodChannel('com.mhetlabs.eyo/acr122u');
   final MethodChannel _ch;
 
+  /// Called with 'usbAttached' or 'usbDetached' when the native side sees the
+  /// reader come or go (also when the app was launched by the USB intent).
+  void listenForUsbEvents(void Function(String event) onEvent) {
+    _ch.setMethodCallHandler((call) async {
+      if (call.method == 'usbAttached' || call.method == 'usbDetached') {
+        onEvent(call.method);
+      }
+      return null;
+    });
+  }
+
+  CardReaderException _fail(PlatformException e, String fallback) =>
+      CardReaderException(e.message ?? fallback, code: e.code);
+
   /// Delay between card polls.
   final Duration pollInterval;
 
@@ -63,7 +77,55 @@ class UsbAcr122uReader implements CardReader {
     try {
       return await _call<bool>('requestPermission') ?? false;
     } on PlatformException catch (e) {
-      throw CardReaderException(e.message ?? 'USB reader unavailable');
+      throw _fail(e, 'USB reader unavailable');
+    } on MissingPluginException {
+      throw CardReaderException('USB reader is not supported on this device');
+    }
+  }
+
+  /// Native ring buffer: every CCID message sent and received, permission and
+  /// claim results, and errors.
+  Future<String> getLog() async {
+    try {
+      return await _call<String>('getLog') ?? '';
+    } on PlatformException catch (e) {
+      throw _fail(e, 'Could not read the reader log');
+    } on MissingPluginException {
+      return '';
+    }
+  }
+
+  Future<void> clearLog() async {
+    try {
+      await _call<bool>('clearLog');
+    } on PlatformException {
+      // Nothing to clear.
+    } on MissingPluginException {
+      // Not running on Android.
+    }
+  }
+
+  /// Step by step self test. Each entry has step, ok (bool) and message.
+  Future<List<DiagnosticStep>> diagnose() async {
+    try {
+      final r = await _ch
+          .invokeListMethod<Map<dynamic, dynamic>>('diagnose')
+          .timeout(
+            const Duration(seconds: 30),
+            onTimeout: () =>
+                throw CardReaderException('The reader did not answer (diagnose)'),
+          );
+      return (r ?? [])
+          .map(
+            (m) => DiagnosticStep(
+              '${m['step']}',
+              m['ok'] == true,
+              '${m['message'] ?? ''}',
+            ),
+          )
+          .toList();
+    } on PlatformException catch (e) {
+      throw _fail(e, 'Diagnostics failed');
     } on MissingPluginException {
       throw CardReaderException('USB reader is not supported on this device');
     }
@@ -74,7 +136,7 @@ class UsbAcr122uReader implements CardReader {
     try {
       return await _call<String>('firmware') ?? '';
     } on PlatformException catch (e) {
-      throw CardReaderException(e.message ?? 'Could not read firmware');
+      throw _fail(e, 'Could not read firmware');
     }
   }
 
@@ -86,7 +148,7 @@ class UsbAcr122uReader implements CardReader {
       return (uid == null || uid.isEmpty) ? null : uid;
     } on PlatformException catch (e) {
       if (e.code == 'no_card') return null;
-      throw CardReaderException(e.message ?? 'Reader error (${e.code})');
+      throw _fail(e, 'Reader error');
     }
   }
 
@@ -97,7 +159,7 @@ class UsbAcr122uReader implements CardReader {
       if (b == null) throw CardReaderException('Empty block');
       return b;
     } on PlatformException catch (e) {
-      throw CardReaderException(e.message ?? 'Read failed (${e.code})');
+      throw _fail(e, 'Read failed');
     }
   }
 
@@ -154,10 +216,20 @@ class UsbAcr122uReader implements CardReader {
       });
       return ok ?? false;
     } on PlatformException catch (e) {
-      throw CardReaderException(e.message ?? 'Write failed (${e.code})');
+      throw _fail(e, 'Write failed');
     }
   }
 
   @override
   Future<void> cancel() async => _cancelled = true;
+}
+
+class DiagnosticStep {
+  const DiagnosticStep(this.step, this.ok, this.message);
+  final String step;
+  final bool ok;
+  final String message;
+
+  @override
+  String toString() => '${ok ? 'OK  ' : 'FAIL'} $step: $message';
 }

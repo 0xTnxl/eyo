@@ -27,12 +27,13 @@ class EyoApp extends StatefulWidget {
   State<EyoApp> createState() => _EyoAppState();
 }
 
-class _EyoAppState extends State<EyoApp> {
+class _EyoAppState extends State<EyoApp> with WidgetsBindingObserver {
   StreamSubscription<List<ConnectivityResult>>? _sub;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     try {
       _sub = Connectivity().onConnectivityChanged.listen((r) {
         if (!r.contains(ConnectivityResult.none) && mounted) {
@@ -43,7 +44,15 @@ class _EyoAppState extends State<EyoApp> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted) {
+      context.read<AppState>().refreshReader('app resumed');
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _sub?.cancel();
     super.dispose();
   }

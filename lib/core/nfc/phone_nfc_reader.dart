@@ -1,6 +1,6 @@
 import 'dart:async';
-import 'dart:typed_data';
 
+import 'package:flutter/services.dart';
 import 'package:nfc_manager/nfc_manager.dart';
 import 'package:nfc_manager/nfc_manager_android.dart';
 
@@ -38,17 +38,21 @@ class PhoneNfcReader implements CardReader {
         }
       }),
     );
-    await NfcManager.instance.startSession(
-      pollingOptions: {NfcPollingOption.iso14443},
-      onDiscovered: (tag) async {
-        if (result.isCompleted) return;
-        try {
-          result.complete(await action(tag));
-        } catch (e) {
-          result.completeError(e);
-        }
-      },
-    );
+    try {
+      await NfcManager.instance.startSession(
+        pollingOptions: {NfcPollingOption.iso14443},
+        onDiscovered: (tag) async {
+          if (result.isCompleted) return;
+          try {
+            result.complete(await action(tag));
+          } catch (e) {
+            result.completeError(e);
+          }
+        },
+      );
+    } on PlatformException catch (e) {
+      throw phoneNfcError(e);
+    }
     try {
       return await result.future.timeout(
         const Duration(seconds: 30),
@@ -113,4 +117,21 @@ class PhoneNfcReader implements CardReader {
       await NfcManager.instance.stopSession();
     } catch (_) {}
   }
+}
+
+/// Turns the nfc_manager platform error into a message the user can act on.
+CardReaderException phoneNfcError(PlatformException e) {
+  if (e.code == 'not_supported' || e.code == 'unavailable') {
+    return CardReaderException(
+      'This phone has no NFC. Connect the ACR122U',
+      code: e.code,
+    );
+  }
+  if (e.code == 'disabled') {
+    return CardReaderException(
+      'NFC is turned off. Enable it in Settings or connect the ACR122U',
+      code: e.code,
+    );
+  }
+  return CardReaderException(e.message ?? 'NFC error', code: e.code);
 }

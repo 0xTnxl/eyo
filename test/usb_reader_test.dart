@@ -1,6 +1,7 @@
 
 import 'package:eyo/core/nfc/card_data.dart';
 import 'package:eyo/core/nfc/card_reader.dart';
+import 'package:eyo/core/nfc/phone_nfc_reader.dart';
 import 'package:eyo/core/nfc/usb_acr122u_reader.dart';
 import 'package:eyo/features/reader_test_screen.dart';
 import 'package:flutter/services.dart';
@@ -221,6 +222,107 @@ void main() {
       await expectLater(
         fastReader().writeRecord('01020304', data),
         throwsA(isA<CardReaderException>()),
+      );
+    });
+  });
+
+  test('native errors keep their code', () async {
+    fakeNative((c) async {
+      if (c.method == 'requestPermission') return true;
+      throw PlatformException(code: 'claim_failed', message: 'Cannot claim');
+    });
+    await expectLater(
+      fastReader().readCard(),
+      throwsA(
+        isA<CardReaderException>()
+            .having((e) => e.code, 'code', 'claim_failed')
+            .having((e) => '$e', 'text', 'Cannot claim [claim_failed]'),
+      ),
+    );
+  });
+
+  test('getLog, clearLog and diagnose call the native side', () async {
+    final calls = <String>[];
+    fakeNative((c) async {
+      calls.add(c.method);
+      switch (c.method) {
+        case 'getLog':
+          return '12:00:00.000 TX 0x62';
+        case 'diagnose':
+          return [
+            {'step': 'device found', 'ok': true, 'message': 'ACR122U'},
+            {'step': 'claim interface', 'ok': false, 'message': 'busy'},
+          ];
+      }
+      return true;
+    });
+    final r = fastReader();
+    expect(await r.getLog(), contains('TX 0x62'));
+    await r.clearLog();
+    final steps = await r.diagnose();
+    expect(calls, ['getLog', 'clearLog', 'diagnose']);
+    expect(steps, hasLength(2));
+    expect(steps[0].ok, isTrue);
+    expect(steps[1].ok, isFalse);
+    expect(steps[1].toString(), 'FAIL claim interface: busy');
+  });
+
+  test('USB attach and detach events reach Dart', () async {
+    final events = <String>[];
+    final r = fastReader()..listenForUsbEvents(events.add);
+    for (final m in ['usbAttached', 'usbDetached']) {
+      await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .handlePlatformMessage(
+            _channel.name,
+            const StandardMethodCodec().encodeMethodCall(MethodCall(m)),
+            (_) {},
+          );
+    }
+    expect(events, ['usbAttached', 'usbDetached']);
+    expect(r.kind, ReaderKind.usb);
+    _channel.setMethodCallHandler(null);
+  });
+
+  test('phone NFC not_supported becomes a clear message', () {
+    final e = phoneNfcError(PlatformException(code: 'not_supported'));
+    expect(e.message, 'This phone has no NFC. Connect the ACR122U');
+    expect('$e', isNot(contains('PlatformException')));
+  });
+
+  group('ReaderTestScreen', () {
+    testWidgets('diagnostics and native log are shown', (tester) async {
+      tester.view.physicalSize = const Size(1000, 3000);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      fakeNative((c) async {
+        switch (c.method) {
+          case 'getLog':
+            return 'TX 0x6B seq=0: FF 00 48 00 00';
+          case 'diagnose':
+            return [
+              {'step': 'open', 'ok': false, 'message': '[claim_failed] busy'},
+            ];
+        }
+        return null;
+      });
+      await tester.pumpWidget(
+        MaterialApp(home: ReaderTestScreen(reader: fastReader())),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<SelectableText>(find.byKey(const Key('reader-native-log')))
+            .data,
+        contains('TX 0x6B'),
+      );
+      await tester.ensureVisible(find.byKey(const Key('reader-diagnose')));
+      await tester.tap(find.byKey(const Key('reader-diagnose')));
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<SelectableText>(find.byKey(const Key('reader-output')))
+            .data,
+        contains('FAIL open: [claim_failed] busy'),
       );
     });
   });

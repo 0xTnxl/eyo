@@ -1,5 +1,8 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:provider/provider.dart';
 
+import '../core/app_state.dart';
 import '../core/nfc/card_data.dart';
 import '../core/nfc/card_reader.dart';
 import '../core/nfc/usb_acr122u_reader.dart';
@@ -19,9 +22,68 @@ class ReaderTestScreen extends StatefulWidget {
 }
 
 class _ReaderTestScreenState extends State<ReaderTestScreen> {
-  late final UsbAcr122uReader _reader = widget.reader ?? UsbAcr122uReader();
+  late final AppState? _app = _findApp();
+  late final UsbAcr122uReader _reader =
+      widget.reader ??
+      (_app?.usbReader is UsbAcr122uReader
+          ? _app!.usbReader as UsbAcr122uReader
+          : UsbAcr122uReader());
   final _lines = <String>[];
+  String _nativeLog = '';
   bool _busy = false;
+
+  AppState? _findApp() {
+    try {
+      return Provider.of<AppState>(context, listen: false);
+    } on ProviderNotFoundException {
+      return null;
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _loadLog();
+  }
+
+  Future<void> _loadLog() async {
+    try {
+      final l = await _reader.getLog();
+      if (mounted) setState(() => _nativeLog = l);
+    } catch (e) {
+      if (mounted) setState(() => _nativeLog = 'Could not read log: $e');
+    }
+  }
+
+  Future<void> _clearLog() async {
+    await _reader.clearLog();
+    _app?.readerLog.clear();
+    await _loadLog();
+  }
+
+  String get _allText => [
+    'Output:',
+    ..._lines,
+    '',
+    'App reader selection (${_app?.readerKind.name ?? 'n/a'}, '
+        '${_app?.readerAuto ?? true ? 'auto' : 'pinned'}):',
+    ...?_app?.readerLog,
+    '',
+    'Native reader log:',
+    _nativeLog,
+  ].join('\n');
+
+  Future<void> _copy() async {
+    await Clipboard.setData(ClipboardData(text: _allText));
+    if (mounted) toast(context, 'Copied to clipboard');
+  }
+
+  Future<void> _diagnose() => _run(() async {
+    _log('Running diagnostics...');
+    for (final step in await _reader.diagnose()) {
+      _log(step.toString());
+    }
+  });
 
   @override
   void dispose() {
@@ -46,6 +108,7 @@ class _ReaderTestScreenState extends State<ReaderTestScreen> {
       _log('ERROR: ${errorText(e)}');
     } finally {
       if (mounted) setState(() => _busy = false);
+      await _loadLog();
     }
   }
 
@@ -142,6 +205,12 @@ class _ReaderTestScreenState extends State<ReaderTestScreen> {
             onPressed: _busy ? null : _tap,
             child: Text(_busy ? 'Working...' : 'Tap test'),
           ),
+          const SizedBox(height: 8),
+          OutlinedButton(
+            key: const Key('reader-diagnose'),
+            onPressed: _busy ? null : _diagnose,
+            child: const Text('Run diagnostics'),
+          ),
           if (_busy) ...[
             const SizedBox(height: 8),
             OutlinedButton(
@@ -155,6 +224,41 @@ class _ReaderTestScreenState extends State<ReaderTestScreen> {
             _lines.isEmpty ? 'Nothing run yet.' : _lines.join('\n'),
             key: const Key('reader-output'),
             style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
+          ),
+          const SectionTitle('Reader selection (app)'),
+          SelectableText(
+            (_app?.readerLog.isEmpty ?? true)
+                ? 'No decisions yet.'
+                : _app!.readerLog.join('\n'),
+            key: const Key('reader-app-log'),
+            style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+          ),
+          const SectionTitle('Native reader log'),
+          Wrap(
+            spacing: 8,
+            children: [
+              OutlinedButton(
+                key: const Key('log-refresh'),
+                onPressed: _loadLog,
+                child: const Text('Refresh'),
+              ),
+              OutlinedButton(
+                key: const Key('log-copy'),
+                onPressed: _copy,
+                child: const Text('Copy all'),
+              ),
+              OutlinedButton(
+                key: const Key('log-clear'),
+                onPressed: _clearLog,
+                child: const Text('Clear'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          SelectableText(
+            _nativeLog.isEmpty ? 'Log is empty.' : _nativeLog,
+            key: const Key('reader-native-log'),
+            style: const TextStyle(fontFamily: 'monospace', fontSize: 11),
           ),
         ],
       ),

@@ -3,10 +3,10 @@ import 'package:provider/provider.dart';
 
 import '../core/app_state.dart';
 import '../core/ledger.dart';
-import '../core/nfc/card_reader.dart';
 import '../theme/theme.dart';
 import '../widgets/nfc_card_illustration.dart';
 import 'common.dart';
+import 'reader_test_screen.dart';
 
 /// Merchant side: enter amount, customer taps card and enters PIN.
 class OfflinePayScreen extends StatefulWidget {
@@ -24,17 +24,19 @@ class _OfflinePayScreenState extends State<OfflinePayScreen> {
   /// is blocked then so the success screen always has this screen to replace.
   bool _locked = false;
 
-  late final CardReader _reader;
+  late final AppState _state;
 
   @override
   void initState() {
     super.initState();
-    _reader = context.read<AppState>().reader;
+    _state = context.read<AppState>();
+    // Resolve the reader when the screen opens and again at charge time.
+    _state.refreshReader('offline pay opened');
   }
 
   @override
   void dispose() {
-    _reader.cancel();
+    _state.reader.cancel();
     _amount.dispose();
     super.dispose();
   }
@@ -56,6 +58,8 @@ class _OfflinePayScreenState extends State<OfflinePayScreen> {
       if (simulatedUid != null) {
         uid = simulatedUid;
       } else {
+        await s.refreshReader('charge');
+        s.logReader('charge using ${s.reader.name}');
         final tap = await s.reader.readCard();
         uid = tap.uid;
       }
@@ -156,6 +160,14 @@ class _OfflinePayScreenState extends State<OfflinePayScreen> {
             ),
             const SizedBox(height: 6),
             Text(_status, key: const Key('pay-status')),
+            TextButton(
+              key: const Key('pay-reader-test'),
+              onPressed: () => Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const ReaderTestScreen()),
+              ),
+              child: const Text('Reader problems? Open reader test'),
+            ),
             const SizedBox(height: 20),
             FilledButton(
               key: const Key('charge-btn'),

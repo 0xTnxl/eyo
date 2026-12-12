@@ -11,19 +11,31 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class FakeReader implements CardReader {
-  FakeReader({this.uid = 'AABBCCDD', this.writeOk = true});
+  FakeReader({
+    this.uid = 'AABBCCDD',
+    this.writeOk = true,
+    this.label = 'Fake reader',
+    this.available = true,
+    this.readError,
+  });
   String uid;
+  final String label;
+  bool available;
+  Object? readError;
   bool writeOk;
   Completer<void>? hang;
   int writes = 0;
   @override
   ReaderKind get kind => ReaderKind.usb;
   @override
-  String get name => 'Fake reader';
+  String get name => label;
   @override
-  Future<bool> isAvailable() async => true;
+  Future<bool> isAvailable() async => available;
   @override
-  Future<CardTap> readCard() async => CardTap(uid, null);
+  Future<CardTap> readCard() async {
+    if (readError != null) throw readError!;
+    return CardTap(uid, null);
+  }
   @override
   Future<bool> writeRecord(String uid, Uint8List data) async {
     writes++;
@@ -35,7 +47,12 @@ class FakeReader implements CardReader {
   Future<void> cancel() async {}
 }
 
-Future<AppState> boot(WidgetTester tester, FakeReader reader) async {
+Future<AppState> boot(
+  WidgetTester tester,
+  FakeReader reader, {
+  CardReader? phone,
+  Map<String, Object> prefs = const {'reader': 'usb'},
+}) async {
   TestWidgetsFlutterBinding.ensureInitialized();
   TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
       .setMockMethodCallHandler(
@@ -52,8 +69,8 @@ Future<AppState> boot(WidgetTester tester, FakeReader reader) async {
   tester.view.physicalSize = const Size(1000, 2400);
   tester.view.devicePixelRatio = 1.0;
   addTearDown(tester.view.reset);
-  SharedPreferences.setMockInitialValues({'reader': 'usb'});
-  final s = AppState(usbReader: reader, phoneReader: reader);
+  SharedPreferences.setMockInitialValues(prefs);
+  final s = AppState(usbReader: reader, phoneReader: phone ?? reader);
   await tester.runAsync(() async {
     await s.init();
     await s.setPin('1234');
@@ -253,5 +270,91 @@ void main() {
     );
     await tester.pumpAndSettle();
     await tapDone(tester);
+  });
+
+  group('reader auto-selection', () {
+    testWidgets('USB dongle attached at start selects the USB reader', (
+      tester,
+    ) async {
+      final usb = FakeReader(label: 'ACR122U (USB)');
+      final phone = FakeReader(label: 'Phone NFC');
+      // No saved choice: previously this always meant the phone reader.
+      final s = await boot(tester, usb, phone: phone, prefs: {});
+      expect(s.readerKind, ReaderKind.usb);
+      expect(s.reader, same(usb));
+    });
+
+    testWidgets('no dongle keeps the phone reader', (tester) async {
+      final usb = FakeReader(label: 'ACR122U (USB)', available: false);
+      final phone = FakeReader(label: 'Phone NFC');
+      final s = await boot(tester, usb, phone: phone, prefs: {});
+      expect(s.readerKind, ReaderKind.phone);
+      expect(s.reader, same(phone));
+    });
+
+    testWidgets('plugging in and removing the dongle switches readers', (
+      tester,
+    ) async {
+      final usb = FakeReader(label: 'ACR122U (USB)', available: false);
+      final phone = FakeReader(label: 'Phone NFC');
+      final s = await boot(tester, usb, phone: phone, prefs: {});
+      expect(s.readerKind, ReaderKind.phone);
+      usb.available = true;
+      await tester.runAsync(() => s.refreshReader('usbAttached'));
+      expect(s.readerKind, ReaderKind.usb);
+      usb.available = false;
+      await tester.runAsync(() => s.refreshReader('usbDetached'));
+      expect(s.readerKind, ReaderKind.phone);
+      expect(s.readerLog.any((l) => l.contains('usbAttached')), isTrue);
+    });
+
+    testWidgets('a pinned reader is not overridden', (tester) async {
+      final usb = FakeReader(label: 'ACR122U (USB)');
+      final phone = FakeReader(label: 'Phone NFC');
+      final s = await boot(
+        tester,
+        usb,
+        phone: phone,
+        prefs: {'reader': 'phone', 'readerAuto': false},
+      );
+      expect(s.readerKind, ReaderKind.phone);
+    });
+
+    testWidgets('offline pay uses the USB reader and shows its name', (
+      tester,
+    ) async {
+      final usb = FakeReader(label: 'ACR122U (USB)', uid: 'AABBCCDD');
+      final phone = FakeReader(
+        label: 'Phone NFC',
+        readError: PlatformException(code: 'not_supported'),
+      );
+      await boot(tester, usb, phone: phone, prefs: {});
+      await issueSimulated(tester);
+      await tapDone(tester);
+      await tester.tap(find.byKey(const Key('act-pay')));
+      await tester.pumpAndSettle();
+      expect(find.text('Reader: ACR122U (USB)'), findsOneWidget);
+      await tester.enterText(find.byKey(const Key('pay-amount')), '5');
+      await tester.tap(find.byKey(const Key('charge-btn')));
+      await pumpUntil(tester, find.byKey(const Key('pin-1')));
+      // The phone reader would have failed with not_supported.
+      expect(find.textContaining('not_supported'), findsNothing);
+    });
+
+    testWidgets('reader errors show code and message on the pay screen', (
+      tester,
+    ) async {
+      final usb = FakeReader(label: 'ACR122U (USB)');
+      await boot(tester, usb, prefs: {});
+      await issueSimulated(tester);
+      await tapDone(tester);
+      usb.readError = CardReaderException('Cannot claim', code: 'claim_failed');
+      await tester.tap(find.byKey(const Key('act-pay')));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const Key('pay-amount')), '5');
+      await tester.tap(find.byKey(const Key('charge-btn')));
+      await tester.pumpAndSettle();
+      expect(find.text('Cannot claim [claim_failed]'), findsOneWidget);
+    });
   });
 }

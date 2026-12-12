@@ -23,17 +23,18 @@ class _IssueCardScreenState extends State<IssueCardScreen> {
   final _pin2 = TextEditingController();
   bool _simulated = false;
   bool _writing = false;
-  late final CardReader _reader;
+  late final AppState _state;
 
   @override
   void initState() {
     super.initState();
-    _reader = context.read<AppState>().reader;
+    _state = context.read<AppState>();
+    _state.refreshReader('issue card opened');
   }
 
   @override
   void dispose() {
-    _reader.cancel();
+    _state.reader.cancel();
     _load.dispose();
     _pin.dispose();
     _pin2.dispose();
@@ -42,6 +43,8 @@ class _IssueCardScreenState extends State<IssueCardScreen> {
 
   Future<void> _scan() async {
     final s = context.read<AppState>();
+    await s.refreshReader('scan');
+    if (!mounted) return;
     setState(() {
       _busy = true;
       _uid = null;

@@ -61,6 +61,21 @@ class _ProfileScreenState extends State<ProfileScreen> {
               setState(() => _readerInfo = '');
             },
           ),
+          SwitchListTile(
+            key: const Key('reader-auto'),
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Auto-select reader'),
+            subtitle: const Text('Use the ACR122U whenever it is plugged in'),
+            value: s.readerAuto,
+            onChanged: (v) {
+              if (v) {
+                s.setReaderAuto();
+              } else {
+                s.setReader(s.readerKind);
+              }
+              setState(() => _readerInfo = '');
+            },
+          ),
           const SizedBox(height: 10),
           Row(
             children: [
