@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- ACS ACR122U: vendor 0x072F (1839), product 0x2200 (8704) -->
+    <usb-device vendor-id="1839" product-id="8704" />
+</resources>
