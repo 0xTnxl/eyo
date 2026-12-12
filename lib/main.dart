@@ -38,7 +38,7 @@ class _EyoAppState extends State<EyoApp> {
         if (!r.contains(ConnectivityResult.none) && mounted) {
           context.read<AppState>().syncOffline();
         }
-      });
+      }, onError: (_) {});
     } catch (_) {}
   }
 

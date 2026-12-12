@@ -28,6 +28,7 @@ class _FundScreenState extends State<FundScreen> {
     try {
       final url = await s.fund(amount);
       if (url == null) {
+        if (!mounted) return;
         nav.pushReplacement(
           MaterialPageRoute(
             builder: (_) => SuccessScreen(
@@ -42,10 +43,7 @@ class _FundScreenState extends State<FundScreen> {
       if (uri == null || uri.scheme != 'https') {
         throw Exception('Refusing to open a non-https checkout link.');
       }
-      final ok = await launchUrl(
-        uri,
-        mode: LaunchMode.externalApplication,
-      );
+      final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
       if (mounted) {
         toast(
           context,
@@ -64,34 +62,39 @@ class _FundScreenState extends State<FundScreen> {
   @override
   Widget build(BuildContext context) {
     final demo = context.watch<AppState>().demoMode;
-    return Scaffold(
-      appBar: AppBar(title: Text(demo ? 'Add test money' : 'Fund wallet')),
-      body: ListView(
-        padding: const EdgeInsets.all(24),
-        children: [
-          Text(
-            demo
-                ? 'Demo mode: this adds fake money to your local wallet.'
-                : 'You will be sent to a secure checkout page.',
-            style: const TextStyle(color: EyoColors.grey),
-          ),
-          const SizedBox(height: 16),
-          TextField(
-            key: const Key('fund-amount'),
-            controller: _amount,
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            style: const TextStyle(fontSize: 28, fontWeight: FontWeight.w800),
-            decoration: const InputDecoration(hintText: '0.00'),
-          ),
-          const SizedBox(height: 24),
-          FilledButton(
-            key: const Key('fund-btn'),
-            onPressed: _busy ? null : _fund,
-            child: Text(
-              _busy ? 'Please wait...' : (demo ? 'Add money' : 'Continue'),
+    return PopScope(
+      canPop: !_busy,
+      child: Scaffold(
+        appBar: AppBar(title: Text(demo ? 'Add test money' : 'Fund wallet')),
+        body: ListView(
+          padding: const EdgeInsets.all(24),
+          children: [
+            Text(
+              demo
+                  ? 'Demo mode: this adds fake money to your local wallet.'
+                  : 'You will be sent to a secure checkout page.',
+              style: const TextStyle(color: EyoColors.grey),
             ),
-          ),
-        ],
+            const SizedBox(height: 16),
+            TextField(
+              key: const Key('fund-amount'),
+              controller: _amount,
+              keyboardType: const TextInputType.numberWithOptions(
+                decimal: true,
+              ),
+              style: const TextStyle(fontSize: 28, fontWeight: FontWeight.w800),
+              decoration: const InputDecoration(hintText: '0.00'),
+            ),
+            const SizedBox(height: 24),
+            FilledButton(
+              key: const Key('fund-btn'),
+              onPressed: _busy ? null : _fund,
+              child: Text(
+                _busy ? 'Please wait...' : (demo ? 'Add money' : 'Continue'),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

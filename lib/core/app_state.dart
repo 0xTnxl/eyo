@@ -16,6 +16,7 @@ import 'nfc/card_reader.dart';
 import 'nfc/phone_nfc_reader.dart';
 import 'nfc/usb_acr122u_reader.dart';
 
+const kCardWriteTimeout = Duration(seconds: 15);
 const kDemoStartMinor = 5000000; // NGN 50,000.00 of test money
 
 class Activity {
@@ -110,9 +111,15 @@ Set<String> rejectedIds(Map<String, dynamic> data) {
 }
 
 class AppState extends ChangeNotifier {
-  AppState({ApiClient? api, FlutterSecureStorage? secure})
-    : api = api ?? ApiClient(),
-      _secure = secure ?? const FlutterSecureStorage() {
+  AppState({
+    ApiClient? api,
+    FlutterSecureStorage? secure,
+    CardReader? usbReader,
+    CardReader? phoneReader,
+  }) : api = api ?? ApiClient(),
+       _secure = secure ?? const FlutterSecureStorage(),
+       usbReader = usbReader ?? UsbAcr122uReader(),
+       phoneReader = phoneReader ?? PhoneNfcReader() {
     this.api.onUnauthorized = _handleUnauthorized;
   }
 
@@ -144,8 +151,8 @@ class AppState extends ChangeNotifier {
   String? lastSyncMessage;
   final _uuid = const Uuid();
 
-  late final UsbAcr122uReader usbReader = UsbAcr122uReader();
-  late final PhoneNfcReader phoneReader = PhoneNfcReader();
+  final CardReader usbReader;
+  final CardReader phoneReader;
   CardReader get reader =>
       readerKind == ReaderKind.usb ? usbReader : phoneReader;
 
@@ -561,27 +568,39 @@ class AppState extends ChangeNotifier {
 
   /// Merchant flow: debit the customer's card purse. Local first; the card
   /// write is best effort. Returns whether the card itself was updated.
-  Future<({OfflineTx tx, bool cardWritten})> offlinePay(
+  Future<({OfflineTx tx, bool cardWritten, String? cardError})> offlinePay(
     String uid,
     int amountMinor, {
     required bool writeToCard,
   }) async {
     final tx = ledger.debit(uid, amountMinor, merchant: displayName);
     var written = false;
+    String? cardError;
     if (writeToCard) {
       try {
         final rec = CardRecord(ledger.balanceOf(uid), ledger.queue.length);
-        written = await reader.writeRecord(uid, rec.encode());
-      } catch (_) {
+        written = await writeCard(uid, rec.encode());
+      } catch (e) {
         written = false;
+        cardError = e.toString().replaceFirst('Exception: ', '');
       }
       // Ledger is authoritative. Flag the card so the mismatch is retried.
       cardByUid(uid)?.cardStale = !written;
     }
     await _log('offline', 'Offline payment received', amountMinor);
     await _changed();
-    return (tx: tx, cardWritten: written);
+    return (tx: tx, cardWritten: written, cardError: cardError);
   }
+
+  /// Card writes never wait forever: a stuck reader fails after
+  /// [kCardWriteTimeout] and the ledger stays authoritative.
+  Future<bool> writeCard(String uid, Uint8List data) => reader
+      .writeRecord(uid, data)
+      .timeout(
+        kCardWriteTimeout,
+        onTimeout: () =>
+            throw CardReaderException('The reader did not answer in time'),
+      );
 
   /// Records the outcome of a card write after the ledger changed.
   Future<void> markCardWrite(String uid, {required bool written}) async {
@@ -598,7 +617,7 @@ class AppState extends ChangeNotifier {
     if (tap.uid != uid) {
       throw Exception('That is a different card. Tap card $uid.');
     }
-    final ok = await reader.writeRecord(
+    final ok = await writeCard(
       uid,
       CardRecord(ledger.balanceOf(uid), ledger.queue.length).encode(),
     );

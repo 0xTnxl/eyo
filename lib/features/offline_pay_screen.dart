@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 
 import '../core/app_state.dart';
 import '../core/ledger.dart';
+import '../core/nfc/card_reader.dart';
 import '../theme/theme.dart';
 import '../widgets/nfc_card_illustration.dart';
 import 'common.dart';
@@ -18,6 +19,25 @@ class _OfflinePayScreenState extends State<OfflinePayScreen> {
   final _amount = TextEditingController();
   String _status = 'Enter an amount, then ask the customer to tap their card.';
   bool _busy = false;
+
+  /// True once the PIN is accepted and the debit/card write is running. Back
+  /// is blocked then so the success screen always has this screen to replace.
+  bool _locked = false;
+
+  late final CardReader _reader;
+
+  @override
+  void initState() {
+    super.initState();
+    _reader = context.read<AppState>().reader;
+  }
+
+  @override
+  void dispose() {
+    _reader.cancel();
+    _amount.dispose();
+    super.dispose();
+  }
 
   Future<void> _charge({String? simulatedUid}) async {
     final s = context.read<AppState>();
@@ -60,12 +80,16 @@ class _OfflinePayScreenState extends State<OfflinePayScreen> {
         if (mounted) setState(() => _status = 'Payment cancelled.');
         return;
       }
-      setState(() => _status = 'Processing...');
+      setState(() {
+        _locked = true;
+        _status = 'Processing...';
+      });
       final result = await s.offlinePay(
         uid,
         amount,
         writeToCard: simulatedUid == null,
       );
+      if (!mounted) return;
       nav.pushReplacement(
         MaterialPageRoute(
           builder: (_) => SuccessScreen(
@@ -75,7 +99,9 @@ class _OfflinePayScreenState extends State<OfflinePayScreen> {
               'Card balance now ${formatMoney(s.ledger.balanceOf(uid))}',
               result.cardWritten
                   ? 'Balance updated on the card'
-                  : 'Card not updated. The device ledger is correct and the '
+                  : 'Card not updated'
+                        '${result.cardError == null ? '' : ' (${result.cardError})'}'
+                        '. The device ledger is correct and the '
                         'card will be refreshed from Offline sync.',
               'Queued for sync (ref ${result.tx.id.substring(0, 8)})',
             ],
@@ -86,93 +112,104 @@ class _OfflinePayScreenState extends State<OfflinePayScreen> {
       if (mounted) {
         setState(() {
           _busy = false;
+          _locked = false;
           _status = e is InsufficientFundsException
               ? 'Declined: card has ${formatMoney(e.available)} offline.'
               : errorText(e);
         });
       }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _locked = false;
+        });
+      }
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final s = context.watch<AppState>();
-    return Scaffold(
-      appBar: AppBar(title: const Text('Offline payment')),
-      body: ListView(
-        padding: const EdgeInsets.all(24),
-        children: [
-          const NfcCardIllustration(subtitle: 'TAP TO PAY'),
-          const SizedBox(height: 20),
-          TextField(
-            key: const Key('pay-amount'),
-            controller: _amount,
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            style: const TextStyle(fontSize: 28, fontWeight: FontWeight.w800),
-            decoration: const InputDecoration(hintText: '0.00'),
-          ),
-          const SizedBox(height: 10),
-          Text(
-            'Reader: ${s.reader.name}',
-            style: const TextStyle(color: EyoColors.grey),
-          ),
-          const SizedBox(height: 6),
-          Text(_status, key: const Key('pay-status')),
-          const SizedBox(height: 20),
-          FilledButton(
-            key: const Key('charge-btn'),
-            onPressed: _busy ? null : () => _charge(),
-            child: Text(_busy ? 'Waiting...' : 'Charge card'),
-          ),
-          if (_busy)
-            Padding(
-              padding: const EdgeInsets.only(top: 12),
-              child: OutlinedButton(
-                onPressed: () => s.reader.cancel(),
-                child: const Text('Cancel'),
+    return PopScope(
+      canPop: !_locked,
+      child: Scaffold(
+        appBar: AppBar(title: const Text('Offline payment')),
+        body: ListView(
+          padding: const EdgeInsets.all(24),
+          children: [
+            const NfcCardIllustration(subtitle: 'TAP TO PAY'),
+            const SizedBox(height: 20),
+            TextField(
+              key: const Key('pay-amount'),
+              controller: _amount,
+              keyboardType: const TextInputType.numberWithOptions(
+                decimal: true,
               ),
+              style: const TextStyle(fontSize: 28, fontWeight: FontWeight.w800),
+              decoration: const InputDecoration(hintText: '0.00'),
             ),
-          if (s.demoMode && s.cards.isNotEmpty && !_busy) ...[
-            const SectionTitle('Simulate a tap (demo)'),
-            for (final c in s.cards)
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: const Icon(Icons.credit_card),
-                title: Text(c.label),
-                subtitle: Text(
-                  'Purse ${formatMoney(s.ledger.balanceOf(c.uid))}',
+            const SizedBox(height: 10),
+            Text(
+              'Reader: ${s.reader.name}',
+              style: const TextStyle(color: EyoColors.grey),
+            ),
+            const SizedBox(height: 6),
+            Text(_status, key: const Key('pay-status')),
+            const SizedBox(height: 20),
+            FilledButton(
+              key: const Key('charge-btn'),
+              onPressed: _busy ? null : () => _charge(),
+              child: Text(_busy ? 'Waiting...' : 'Charge card'),
+            ),
+            if (_busy)
+              Padding(
+                padding: const EdgeInsets.only(top: 12),
+                child: OutlinedButton(
+                  onPressed: () => s.reader.cancel(),
+                  child: const Text('Cancel'),
                 ),
-                trailing: const Icon(Icons.chevron_right),
-                onTap: () => _charge(simulatedUid: c.uid),
               ),
-          ],
-          if (s.demoMode && s.cards.isNotEmpty && !_busy) ...[
-            const SectionTitle('Load a card purse (test money)'),
-            for (final c in s.cards)
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                title: Text(c.label),
-                subtitle: Text(
-                  'Purse ${formatMoney(s.ledger.balanceOf(c.uid))}',
+            if (s.demoMode && s.cards.isNotEmpty && !_busy) ...[
+              const SectionTitle('Simulate a tap (demo)'),
+              for (final c in s.cards)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.credit_card),
+                  title: Text(c.label),
+                  subtitle: Text(
+                    'Purse ${formatMoney(s.ledger.balanceOf(c.uid))}',
+                  ),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => _charge(simulatedUid: c.uid),
                 ),
-                trailing: TextButton(
-                  onPressed: () async {
-                    try {
-                      await s.loadPurse(c.uid, 100000);
-                      if (context.mounted) {
-                        toast(context, 'Loaded ${formatMoney(100000)}');
+            ],
+            if (s.demoMode && s.cards.isNotEmpty && !_busy) ...[
+              const SectionTitle('Load a card purse (test money)'),
+              for (final c in s.cards)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(c.label),
+                  subtitle: Text(
+                    'Purse ${formatMoney(s.ledger.balanceOf(c.uid))}',
+                  ),
+                  trailing: TextButton(
+                    onPressed: () async {
+                      try {
+                        await s.loadPurse(c.uid, 100000);
+                        if (context.mounted) {
+                          toast(context, 'Loaded ${formatMoney(100000)}');
+                        }
+                      } catch (e) {
+                        if (context.mounted) toast(context, errorText(e));
                       }
-                    } catch (e) {
-                      if (context.mounted) toast(context, errorText(e));
-                    }
-                  },
-                  child: const Text('+ 1,000'),
+                    },
+                    child: const Text('+ 1,000'),
+                  ),
                 ),
-              ),
+            ],
           ],
-        ],
+        ),
       ),
     );
   }

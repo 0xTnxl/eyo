@@ -10,6 +10,8 @@ import 'card_reader.dart';
 final _defaultKey = Uint8List.fromList(List.filled(6, 0xFF));
 
 class PhoneNfcReader implements CardReader {
+  Completer<void>? _cancel;
+
   @override
   ReaderKind get kind => ReaderKind.phone;
   @override
@@ -28,6 +30,14 @@ class PhoneNfcReader implements CardReader {
   /// Runs [action] once when a tag is discovered, then stops the session.
   Future<T> _session<T>(Future<T> Function(NfcTag tag) action) async {
     final result = Completer<T>();
+    final cancel = _cancel = Completer<void>();
+    unawaited(
+      cancel.future.then((_) {
+        if (!result.isCompleted) {
+          result.completeError(CardReaderException('Cancelled'));
+        }
+      }),
+    );
     await NfcManager.instance.startSession(
       pollingOptions: {NfcPollingOption.iso14443},
       onDiscovered: (tag) async {
@@ -97,6 +107,8 @@ class PhoneNfcReader implements CardReader {
 
   @override
   Future<void> cancel() async {
+    final c = _cancel;
+    if (c != null && !c.isCompleted) c.complete();
     try {
       await NfcManager.instance.stopSession();
     } catch (_) {}

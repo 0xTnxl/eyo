@@ -5,6 +5,7 @@ import '../core/app_state.dart';
 import '../core/nfc/card_reader.dart';
 import '../theme/theme.dart';
 import 'common.dart';
+import 'reader_test_screen.dart';
 
 class ProfileScreen extends StatefulWidget {
   const ProfileScreen({super.key});
@@ -73,6 +74,15 @@ class _ProfileScreenState extends State<ProfileScreen> {
               const SizedBox(width: 12),
               Text(_readerInfo),
             ],
+          ),
+          const SizedBox(height: 10),
+          OutlinedButton(
+            key: const Key('reader-test-btn'),
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const ReaderTestScreen()),
+            ),
+            child: const Text('Reader test (ACR122U)'),
           ),
           const SizedBox(height: 32),
           OutlinedButton(

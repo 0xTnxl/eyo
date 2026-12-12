@@ -8,8 +8,11 @@ class CardReaderException implements Exception {
 }
 
 class CardTap {
-  CardTap(this.uid, this.record);
+  CardTap(this.uid, this.record, {this.recordError});
   final String uid;
+
+  /// Why [record] is null (for example authentication failed), if known.
+  final String? recordError;
 
   /// Raw 16-byte block read from the card, or null if unreadable.
   final Uint8List? record;

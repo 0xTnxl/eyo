@@ -22,6 +22,23 @@ class _IssueCardScreenState extends State<IssueCardScreen> {
   final _pin = TextEditingController();
   final _pin2 = TextEditingController();
   bool _simulated = false;
+  bool _writing = false;
+  late final CardReader _reader;
+
+  @override
+  void initState() {
+    super.initState();
+    _reader = context.read<AppState>().reader;
+  }
+
+  @override
+  void dispose() {
+    _reader.cancel();
+    _load.dispose();
+    _pin.dispose();
+    _pin2.dispose();
+    super.dispose();
+  }
 
   Future<void> _scan() async {
     final s = context.read<AppState>();
@@ -64,7 +81,11 @@ class _IssueCardScreenState extends State<IssueCardScreen> {
       toast(context, 'Customer PINs do not match');
       return;
     }
-    setState(() => _busy = true);
+    setState(() {
+      _busy = true;
+      _writing = true;
+    });
+    String? writeError;
     try {
       if (load > s.walletMinor) {
         throw Exception('Starting balance is more than your wallet balance');
@@ -74,13 +95,16 @@ class _IssueCardScreenState extends State<IssueCardScreen> {
       var written = false;
       if (!_simulated) {
         try {
-          written = await s.reader.writeRecord(
+          written = await s.writeCard(
             uid,
             CardRecord(s.ledger.balanceOf(uid), 0).encode(),
           );
-        } catch (_) {}
+        } catch (e) {
+          writeError = errorText(e);
+        }
         await s.markCardWrite(uid, written: written);
       }
+      if (!mounted) return;
       nav.pushReplacement(
         MaterialPageRoute(
           builder: (_) => SuccessScreen(
@@ -89,6 +113,7 @@ class _IssueCardScreenState extends State<IssueCardScreen> {
             details: [
               note,
               if (load > 0) 'Offline purse loaded with ${formatMoney(load)}',
+              if (writeError != null) 'Card write error: $writeError',
               written
                   ? 'Balance written to the card'
                   : _simulated
@@ -101,7 +126,10 @@ class _IssueCardScreenState extends State<IssueCardScreen> {
       );
     } catch (e) {
       if (mounted) {
-        setState(() => _busy = false);
+        setState(() {
+          _busy = false;
+          _writing = false;
+        });
         toast(context, errorText(e));
       }
     }
@@ -110,95 +138,106 @@ class _IssueCardScreenState extends State<IssueCardScreen> {
   @override
   Widget build(BuildContext context) {
     final s = context.watch<AppState>();
-    return Scaffold(
-      appBar: AppBar(title: const Text('Issue NFC card')),
-      body: ListView(
-        padding: const EdgeInsets.all(24),
-        children: [
-          NfcCardIllustration(subtitle: _uid ?? 'TAP A BLANK CARD'),
-          const SizedBox(height: 20),
-          Text(
-            'Reader: ${s.reader.name}',
-            style: const TextStyle(color: EyoColors.grey),
-          ),
-          const SizedBox(height: 6),
-          Text(_status, key: const Key('issue-status')),
-          if (_uid != null) ...[
+    return PopScope(
+      canPop: !_writing,
+      child: Scaffold(
+        appBar: AppBar(title: const Text('Issue NFC card')),
+        body: ListView(
+          padding: const EdgeInsets.all(24),
+          children: [
+            NfcCardIllustration(subtitle: _uid ?? 'TAP A BLANK CARD'),
             const SizedBox(height: 20),
-            const Text(
-              'Starting offline balance (test money)',
-              style: TextStyle(fontWeight: FontWeight.w600),
+            Text(
+              'Reader: ${s.reader.name}',
+              style: const TextStyle(color: EyoColors.grey),
             ),
-            const SizedBox(height: 8),
-            TextField(
-              key: const Key('issue-load'),
-              controller: _load,
-              keyboardType: const TextInputType.numberWithOptions(
-                decimal: true,
+            const SizedBox(height: 6),
+            Text(_status, key: const Key('issue-status')),
+            if (_uid != null) ...[
+              const SizedBox(height: 20),
+              const Text(
+                'Starting offline balance (test money)',
+                style: TextStyle(fontWeight: FontWeight.w600),
               ),
-              decoration: const InputDecoration(hintText: '0.00'),
-            ),
-            const SizedBox(height: 20),
-            const Text(
-              'Customer card PIN (4 digits)',
-              style: TextStyle(fontWeight: FontWeight.w600),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              key: const Key('issue-pin'),
-              controller: _pin,
-              obscureText: true,
-              maxLength: 4,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(hintText: 'PIN'),
-            ),
-            TextField(
-              key: const Key('issue-pin2'),
-              controller: _pin2,
-              obscureText: true,
-              maxLength: 4,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(hintText: 'Confirm PIN'),
-            ),
-          ],
-          const SizedBox(height: 24),
-          if (_uid == null)
-            FilledButton(
-              key: const Key('scan-btn'),
-              onPressed: _busy ? null : _scan,
-              child: Text(_busy ? 'Scanning...' : 'Scan card'),
-            )
-          else
-            FilledButton(
-              key: const Key('issue-btn'),
-              onPressed: _busy ? null : _issue,
-              child: Text(_busy ? 'Issuing...' : 'Issue card'),
-            ),
-          if (s.demoMode && _uid == null) ...[
-            const SizedBox(height: 12),
-            OutlinedButton(
-              key: const Key('sim-card'),
-              onPressed: () => setState(() {
-                _simulated = true;
-                _uid =
-                    'DEMO${DateTime.now().millisecondsSinceEpoch % 100000000}';
-                _status = 'Simulated card (demo mode). Ready to issue.';
-              }),
-              child: const Text('Use a simulated card'),
-            ),
-          ],
-          if (s.cards.isNotEmpty) ...[
-            const SectionTitle('Issued cards'),
-            for (final c in s.cards)
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: const Icon(Icons.credit_card),
-                title: Text(c.label),
-                subtitle: Text(c.uid),
-                trailing: Text(formatMoney(s.ledger.balanceOf(c.uid))),
+              const SizedBox(height: 8),
+              TextField(
+                key: const Key('issue-load'),
+                controller: _load,
+                keyboardType: const TextInputType.numberWithOptions(
+                  decimal: true,
+                ),
+                decoration: const InputDecoration(hintText: '0.00'),
               ),
+              const SizedBox(height: 20),
+              const Text(
+                'Customer card PIN (4 digits)',
+                style: TextStyle(fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                key: const Key('issue-pin'),
+                controller: _pin,
+                obscureText: true,
+                maxLength: 4,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(hintText: 'PIN'),
+              ),
+              TextField(
+                key: const Key('issue-pin2'),
+                controller: _pin2,
+                obscureText: true,
+                maxLength: 4,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(hintText: 'Confirm PIN'),
+              ),
+            ],
+            const SizedBox(height: 24),
+            if (_uid == null)
+              FilledButton(
+                key: const Key('scan-btn'),
+                onPressed: _busy ? null : _scan,
+                child: Text(_busy ? 'Scanning...' : 'Scan card'),
+              )
+            else
+              FilledButton(
+                key: const Key('issue-btn'),
+                onPressed: _busy ? null : _issue,
+                child: Text(_busy ? 'Issuing...' : 'Issue card'),
+              ),
+            if (_busy && !_writing && _uid == null) ...[
+              const SizedBox(height: 12),
+              OutlinedButton(
+                key: const Key('scan-cancel'),
+                onPressed: () => s.reader.cancel(),
+                child: const Text('Cancel'),
+              ),
+            ],
+            if (s.demoMode && _uid == null) ...[
+              const SizedBox(height: 12),
+              OutlinedButton(
+                key: const Key('sim-card'),
+                onPressed: () => setState(() {
+                  _simulated = true;
+                  _uid =
+                      'DEMO${DateTime.now().millisecondsSinceEpoch % 100000000}';
+                  _status = 'Simulated card (demo mode). Ready to issue.';
+                }),
+                child: const Text('Use a simulated card'),
+              ),
+            ],
+            if (s.cards.isNotEmpty) ...[
+              const SectionTitle('Issued cards'),
+              for (final c in s.cards)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.credit_card),
+                  title: Text(c.label),
+                  subtitle: Text(c.uid),
+                  trailing: Text(formatMoney(s.ledger.balanceOf(c.uid))),
+                ),
+            ],
           ],
-        ],
+        ),
       ),
     );
   }
