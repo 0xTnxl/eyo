@@ -49,7 +49,7 @@ class _OfflinePayScreenState extends State<OfflinePayScreen> {
       final ok = await confirmPin(
         context,
         verify: s.verifyPin,
-        title: 'Customer PIN for ${formatMoney(amount)}',
+        title: 'Demo PIN (merchant device) for ${formatMoney(amount)}',
       );
       if (!ok || !mounted) {
         if (mounted) setState(() => _status = 'Payment cancelled.');
@@ -142,7 +142,7 @@ class _OfflinePayScreenState extends State<OfflinePayScreen> {
                 onTap: () => _charge(simulatedUid: c.uid),
               ),
           ],
-          if (s.cards.isNotEmpty && !_busy) ...[
+          if (s.demoMode && s.cards.isNotEmpty && !_busy) ...[
             const SectionTitle('Load a card purse (test money)'),
             for (final c in s.cards)
               ListTile(

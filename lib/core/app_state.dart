@@ -65,6 +65,39 @@ class IssuedCard {
   );
 }
 
+/// Ids the server reported as rejected/failed in a reconcile response.
+/// Reads `rejected`/`failed` lists (of ids or maps with an id) and
+/// `results` entries whose status is not ok. Unknown shapes yield none.
+Set<String> rejectedIds(Map<String, dynamic> data) {
+  final out = <String>{};
+  String? idOf(dynamic e) {
+    if (e is Map) return (e['id'] ?? e['transactionId'])?.toString();
+    return e?.toString();
+  }
+
+  for (final key in ['rejected', 'failed']) {
+    final v = data[key];
+    if (v is List) {
+      for (final e in v) {
+        final id = idOf(e);
+        if (id != null) out.add(id);
+      }
+    }
+  }
+  final results = data['results'];
+  if (results is List) {
+    for (final e in results) {
+      if (e is! Map) continue;
+      final st = (e['status'] ?? '').toString().toLowerCase();
+      final bad = e['success'] == false ||
+          ['rejected', 'failed', 'error', 'invalid'].contains(st);
+      final id = idOf(e);
+      if (bad && id != null) out.add(id);
+    }
+  }
+  return out;
+}
+
 class AppState extends ChangeNotifier {
   AppState({ApiClient? api, FlutterSecureStorage? secure})
     : api = api ?? ApiClient(),
@@ -450,6 +483,9 @@ class AppState extends ChangeNotifier {
 
   /// Moves test money from the wallet into a card's offline purse.
   Future<void> loadPurse(String uid, int amountMinor) async {
+    if (!demoMode) {
+      throw ApiException('Purse loading is only available in demo mode.');
+    }
     if (amountMinor > walletMinor) {
       throw ApiException('Insufficient wallet balance.');
     }
@@ -515,16 +551,22 @@ class AppState extends ChangeNotifier {
             }
           }
         }
-        await api.reconcile({
+        final r = await api.reconcile({
           'deviceId': deviceId,
           'transactions': pending
               .map((t) => t.toReconcileJson(deviceId))
               .toList(),
         });
+        final rejected = rejectedIds(r.map);
+        var accepted = 0;
         for (final t in pending) {
+          if (rejected.contains(t.id)) continue;
           t.synced = true;
+          accepted++;
         }
-        lastSyncMessage = 'Synced ${pending.length} transactions';
+        lastSyncMessage = rejected.isEmpty
+            ? 'Synced $accepted transactions'
+            : 'Synced $accepted, ${rejected.length} rejected by server';
         await refreshWallet(silent: true);
       }
     } on ApiException catch (e) {

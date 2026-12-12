@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:eyo/core/api_client.dart';
+import 'package:eyo/core/app_state.dart';
 import 'package:eyo/core/ledger.dart';
 import 'package:eyo/core/nfc/card_data.dart';
 import 'package:eyo/theme/theme.dart';
@@ -89,5 +90,21 @@ void main() {
     expect(r.counter, 3);
     final bad = Uint8List.fromList(bytes)..[5] ^= 1;
     expect(CardRecord.decode(bad), isNull);
+  });
+
+  group('rejectedIds', () {
+    test('reads rejected lists and failed results', () {
+      expect(
+        rejectedIds({
+          'rejected': ['a', {'id': 'b'}],
+          'results': [
+            {'id': 'c', 'status': 'failed'},
+            {'id': 'd', 'status': 'ok'},
+          ],
+        }),
+        {'a', 'b', 'c'},
+      );
+      expect(rejectedIds({}), isEmpty);
+    });
   });
 }

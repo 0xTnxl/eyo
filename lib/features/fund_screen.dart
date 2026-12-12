@@ -38,8 +38,12 @@ class _FundScreenState extends State<FundScreen> {
         );
         return;
       }
+      final uri = Uri.tryParse(url);
+      if (uri == null || uri.scheme != 'https') {
+        throw Exception('Refusing to open a non-https checkout link.');
+      }
       final ok = await launchUrl(
-        Uri.parse(url),
+        uri,
         mode: LaunchMode.externalApplication,
       );
       if (mounted) {

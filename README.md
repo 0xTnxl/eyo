@@ -11,7 +11,7 @@ Design: black and white minimal fintech style, black balance cards, a black NFC 
 - Send money: recipient lookup by phone, amount, PIN confirmation, idempotency key per attempt
 - Fund wallet (opens the checkout URL) or add test money in demo mode
 - Issue NFC card: tap a blank card, read its UID, assign it, load a starting offline balance
-- Offline payments: merchant enters an amount, customer taps the card and enters the PIN, the card purse is debited locally and the transaction is queued
+- Offline payments: merchant enters an amount, customer taps the card and a PIN is confirmed (demo limit: it is checked against this device's PIN, not a per-card PIN), the card purse is debited locally and the transaction is queued
 - Sync: registers the device and posts queued transactions, automatically when connectivity returns
 - Card readers: phone NFC or ACR122U over USB host, chosen in Profile
 

@@ -103,6 +103,10 @@ class Acr122uPlugin(private val context: Context, messenger: BinaryMessenger) :
                 val block = call.argument<Int>("block") ?: 4
                 val data = call.argument<ByteArray>("data")
                 val key = call.argument<ByteArray>("key") ?: ByteArray(6) { 0xFF.toByte() }
+                if (block < 4 || (block + 1) % 4 == 0) {
+                    result.error("bad_args", "Refusing to write block $block (manufacturer or sector trailer)", null)
+                    return
+                }
                 if (data == null || data.size != 16) {
                     result.error("bad_args", "data must be 16 bytes", null)
                     return
