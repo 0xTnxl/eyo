@@ -42,6 +42,7 @@ dependencies:
   nfc_manager: ^4.4.0
   url_launcher: ^6.3.3
   uuid: ^4.7.0
+  crypto: ^3.0.8
   connectivity_plus: ^7.3.2
 
 dev_dependencies:

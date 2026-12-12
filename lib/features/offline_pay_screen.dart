@@ -42,14 +42,19 @@ class _OfflinePayScreenState extends State<OfflinePayScreen> {
       if (s.cardByUid(uid) == null) {
         throw Exception('This card was not issued on this device');
       }
+      if (!s.cardHasPin(uid)) {
+        throw Exception(
+          'This card has no PIN. Issue it again from Issue card to set one.',
+        );
+      }
       if (s.ledger.balanceOf(uid) < amount) {
         throw InsufficientFundsException(s.ledger.balanceOf(uid), amount);
       }
       if (!mounted) return;
       final ok = await confirmPin(
         context,
-        verify: s.verifyPin,
-        title: 'Demo PIN (merchant device) for ${formatMoney(amount)}',
+        verify: (pin) => s.verifyCardPin(uid, pin),
+        title: 'Customer card PIN for ${formatMoney(amount)}',
       );
       if (!ok || !mounted) {
         if (mounted) setState(() => _status = 'Payment cancelled.');
@@ -70,7 +75,8 @@ class _OfflinePayScreenState extends State<OfflinePayScreen> {
               'Card balance now ${formatMoney(s.ledger.balanceOf(uid))}',
               result.cardWritten
                   ? 'Balance updated on the card'
-                  : 'Recorded on this device',
+                  : 'Card not updated. The device ledger is correct and the '
+                        'card will be refreshed from Offline sync.',
               'Queued for sync (ref ${result.tx.id.substring(0, 8)})',
             ],
           ),

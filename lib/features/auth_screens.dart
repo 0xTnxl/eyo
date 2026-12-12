@@ -42,6 +42,14 @@ class _LoginScreenState extends State<LoginScreen> {
               'Welcome back',
               style: TextStyle(fontSize: 30, fontWeight: FontWeight.w800),
             ),
+            if (s.sessionMessage != null) ...[
+              const SizedBox(height: 12),
+              Text(
+                s.sessionMessage!,
+                key: const Key('session-message'),
+                style: const TextStyle(color: EyoColors.red),
+              ),
+            ],
             const SizedBox(height: 28),
             TextField(
               key: const Key('login-id'),

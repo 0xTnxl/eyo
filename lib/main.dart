@@ -52,6 +52,7 @@ class _EyoAppState extends State<EyoApp> {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'Eyo',
+      navigatorKey: context.read<AppState>().navigatorKey,
       debugShowCheckedModeBanner: false,
       theme: buildEyoTheme(),
       home: const _Root(),

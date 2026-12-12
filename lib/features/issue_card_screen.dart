@@ -19,12 +19,16 @@ class _IssueCardScreenState extends State<IssueCardScreen> {
   String? _uid;
   bool _busy = false;
   final _load = TextEditingController(text: '5000');
+  final _pin = TextEditingController();
+  final _pin2 = TextEditingController();
+  bool _simulated = false;
 
   Future<void> _scan() async {
     final s = context.read<AppState>();
     setState(() {
       _busy = true;
       _uid = null;
+      _simulated = false;
       _status = s.readerKind == ReaderKind.phone
           ? 'Hold the card against the back of your phone...'
           : 'Waiting for a card on the ACR122U...';
@@ -51,20 +55,32 @@ class _IssueCardScreenState extends State<IssueCardScreen> {
     final uid = _uid;
     if (uid == null) return;
     final load = parseMinor(_load.text) ?? 0;
+    final pin = _pin.text;
+    if (!RegExp(r'^\d{4}$').hasMatch(pin)) {
+      toast(context, 'Customer PIN must be 4 digits');
+      return;
+    }
+    if (pin != _pin2.text) {
+      toast(context, 'Customer PINs do not match');
+      return;
+    }
     setState(() => _busy = true);
     try {
       if (load > s.walletMinor) {
         throw Exception('Starting balance is more than your wallet balance');
       }
-      final note = await s.issueCard(uid);
+      final note = await s.issueCard(uid, cardPin: pin);
       if (load > 0) await s.loadPurse(uid, load);
       var written = false;
-      try {
-        written = await s.reader.writeRecord(
-          uid,
-          CardRecord(s.ledger.balanceOf(uid), 0).encode(),
-        );
-      } catch (_) {}
+      if (!_simulated) {
+        try {
+          written = await s.reader.writeRecord(
+            uid,
+            CardRecord(s.ledger.balanceOf(uid), 0).encode(),
+          );
+        } catch (_) {}
+        await s.markCardWrite(uid, written: written);
+      }
       nav.pushReplacement(
         MaterialPageRoute(
           builder: (_) => SuccessScreen(
@@ -75,7 +91,10 @@ class _IssueCardScreenState extends State<IssueCardScreen> {
               if (load > 0) 'Offline purse loaded with ${formatMoney(load)}',
               written
                   ? 'Balance written to the card'
-                  : 'Card write not supported, balance kept on device',
+                  : _simulated
+                  ? 'Simulated card, balance kept on device'
+                  : 'Card not updated. Balance kept on device; retry from '
+                        'Offline sync.',
             ],
           ),
         ),
@@ -119,6 +138,28 @@ class _IssueCardScreenState extends State<IssueCardScreen> {
               ),
               decoration: const InputDecoration(hintText: '0.00'),
             ),
+            const SizedBox(height: 20),
+            const Text(
+              'Customer card PIN (4 digits)',
+              style: TextStyle(fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              key: const Key('issue-pin'),
+              controller: _pin,
+              obscureText: true,
+              maxLength: 4,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(hintText: 'PIN'),
+            ),
+            TextField(
+              key: const Key('issue-pin2'),
+              controller: _pin2,
+              obscureText: true,
+              maxLength: 4,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(hintText: 'Confirm PIN'),
+            ),
           ],
           const SizedBox(height: 24),
           if (_uid == null)
@@ -138,6 +179,7 @@ class _IssueCardScreenState extends State<IssueCardScreen> {
             OutlinedButton(
               key: const Key('sim-card'),
               onPressed: () => setState(() {
+                _simulated = true;
                 _uid =
                     'DEMO${DateTime.now().millisecondsSinceEpoch % 100000000}';
                 _status = 'Simulated card (demo mode). Ready to issue.';

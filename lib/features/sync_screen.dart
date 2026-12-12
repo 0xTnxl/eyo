@@ -41,6 +41,39 @@ class SyncScreen extends StatelessWidget {
                   },
             child: Text(s.syncing ? 'Syncing...' : 'Sync now'),
           ),
+          if (s.staleCards.isNotEmpty) ...[
+            const SectionTitle('Cards needing update'),
+            const Text(
+              'The device ledger is correct, but these cards were not updated. '
+              'Tap each card to rewrite its balance.',
+              style: TextStyle(color: EyoColors.grey),
+            ),
+            for (final c in s.staleCards)
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.warning_amber, color: EyoColors.red),
+                title: Text(c.label),
+                subtitle: Text(c.uid),
+                trailing: TextButton(
+                  onPressed: () async {
+                    try {
+                      final ok = await s.refreshCard(c.uid);
+                      if (context.mounted) {
+                        toast(
+                          context,
+                          ok
+                              ? 'Card updated'
+                              : 'Card still not updated (write unsupported)',
+                        );
+                      }
+                    } catch (e) {
+                      if (context.mounted) toast(context, errorText(e));
+                    }
+                  },
+                  child: const Text('Update card'),
+                ),
+              ),
+          ],
           const SectionTitle('Transactions'),
           if (queue.isEmpty)
             const Text(

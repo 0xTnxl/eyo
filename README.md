@@ -11,7 +11,7 @@ Design: black and white minimal fintech style, black balance cards, a black NFC 
 - Send money: recipient lookup by phone, amount, PIN confirmation, idempotency key per attempt
 - Fund wallet (opens the checkout URL) or add test money in demo mode
 - Issue NFC card: tap a blank card, read its UID, assign it, load a starting offline balance
-- Offline payments: merchant enters an amount, customer taps the card and a PIN is confirmed (demo limit: it is checked against this device's PIN, not a per-card PIN), the card purse is debited locally and the transaction is queued
+- Offline payments: merchant enters an amount, customer taps the card and the customer's per-card PIN is confirmed (set when the card is issued; stored only as a salted PBKDF2 hash), the card purse is debited locally and the transaction is queued
 - Sync: registers the device and posts queued transactions, automatically when connectivity returns
 - Card readers: phone NFC or ACR122U over USB host, chosen in Profile
 
@@ -49,10 +49,16 @@ The reader is matched by vendor `0x072F` and product `0x2200`. Plugging it in ca
 1. Open the app, tap Get started, create a PIN.
 2. Leave Demo mode on (test money). Create an account and sign in. For the live API, turn Demo mode off before registering.
 3. Home shows the wallet balance. Tap Add test money to top up.
-4. Tap Issue card, scan a blank card (or use the simulated card in demo mode), set a starting offline balance, and issue it.
+4. Tap Issue card, scan a blank card (or use the simulated card in demo mode), set a starting offline balance and a 4 digit customer card PIN, and issue it.
 5. Tap Send money, enter a phone number, find the recipient, enter an amount, confirm with the PIN, see the green check.
-6. Turn on airplane mode. Tap Offline pay, enter an amount, charge the card (tap or pick the simulated card), enter the PIN. The card balance drops and the payment is queued.
+6. Turn on airplane mode. Tap Offline pay, enter an amount, charge the card (tap or pick the simulated card), enter the card's customer PIN. The card balance drops and the payment is queued.
 7. Turn the network back on. The app syncs automatically, or open Sync and tap Sync now. Queued items change to Synced.
+
+## Security notes
+
+- The app PIN and each card PIN are stored as salted PBKDF2-HMAC-SHA256 hashes (random per-record salt) in secure storage. After 5 wrong attempts the PIN locks for 30 seconds, doubling every further 5 failures up to 15 minutes. The counter survives restarts.
+- A 401 from the server clears the session and returns to sign-in with a message.
+- The device ledger is the authority. If a card write fails, the card is flagged and listed under Offline sync with an "Update card" action that rewrites it from the ledger.
 
 ## Known limitations
 

@@ -86,6 +86,9 @@ class ApiClient {
   final String baseUrl;
   String? token;
 
+  /// Called when an authenticated request gets HTTP 401 (expired session).
+  void Function()? onUnauthorized;
+
   Map<String, String> get _headers => {
     'Content-Type': 'application/json',
     'Accept': 'application/json',
@@ -109,6 +112,7 @@ class ApiClient {
             .post(uri, headers: _headers, body: jsonEncode(body ?? {}))
             .timeout(const Duration(seconds: 20));
       }
+      if (r.statusCode == 401 && token != null) onUnauthorized?.call();
       return ApiResponse.parse(r.statusCode, r.body);
     } on ApiException {
       rethrow;

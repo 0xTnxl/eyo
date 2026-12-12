@@ -1,13 +1,16 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart';
+import 'package:material_ui/material_ui.dart' show GlobalKey, NavigatorState;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 
 import 'api_client.dart';
 import 'ledger.dart';
+import 'pin_security.dart';
 import 'nfc/card_data.dart';
 import 'nfc/card_reader.dart';
 import 'nfc/phone_nfc_reader.dart';
@@ -45,23 +48,30 @@ class IssuedCard {
     this.label,
     this.issuedAt, {
     this.assignedRemote = false,
+    this.cardStale = false,
   });
   final String uid;
   final String label;
   final DateTime issuedAt;
   bool assignedRemote;
 
+  /// True when the ledger changed but the physical card write failed, so the
+  /// card block does not match the device ledger (the ledger is authority).
+  bool cardStale;
+
   Map<String, dynamic> toJson() => {
     'uid': uid,
     'label': label,
     'issuedAt': issuedAt.toIso8601String(),
     'assignedRemote': assignedRemote,
+    'cardStale': cardStale,
   };
   factory IssuedCard.fromJson(Map<String, dynamic> j) => IssuedCard(
     j['uid'] as String,
     j['label'] as String,
     DateTime.parse(j['issuedAt'] as String),
     assignedRemote: j['assignedRemote'] as bool? ?? false,
+    cardStale: j['cardStale'] as bool? ?? false,
   );
 }
 
@@ -89,7 +99,8 @@ Set<String> rejectedIds(Map<String, dynamic> data) {
     for (final e in results) {
       if (e is! Map) continue;
       final st = (e['status'] ?? '').toString().toLowerCase();
-      final bad = e['success'] == false ||
+      final bad =
+          e['success'] == false ||
           ['rejected', 'failed', 'error', 'invalid'].contains(st);
       final id = idOf(e);
       if (bad && id != null) out.add(id);
@@ -101,7 +112,9 @@ Set<String> rejectedIds(Map<String, dynamic> data) {
 class AppState extends ChangeNotifier {
   AppState({ApiClient? api, FlutterSecureStorage? secure})
     : api = api ?? ApiClient(),
-      _secure = secure ?? const FlutterSecureStorage();
+      _secure = secure ?? const FlutterSecureStorage() {
+    this.api.onUnauthorized = _handleUnauthorized;
+  }
 
   final ApiClient api;
   final FlutterSecureStorage _secure;
@@ -111,7 +124,12 @@ class AppState extends ChangeNotifier {
   bool demoMode = true;
   ReaderKind readerKind = ReaderKind.phone;
   String? token;
-  String? pinHash;
+  PinRecord? appPin;
+  final Map<String, PinRecord> cardPins = {};
+  final navigatorKey = GlobalKey<NavigatorState>();
+
+  /// Shown on the sign-in screen after the server rejects the session.
+  String? sessionMessage;
   Map<String, dynamic> user = {};
   int walletMinor = kDemoStartMinor;
   int remoteOfflineMinor = 0;
@@ -159,7 +177,13 @@ class AppState extends ChangeNotifier {
     deviceRegistered = _prefs.getBool('deviceRegistered') ?? false;
     try {
       token = await _secure.read(key: 'token');
-      pinHash = await _secure.read(key: 'pin');
+      appPin = PinRecord.tryParse(await _secure.read(key: 'pinrec'));
+      for (final c in cards) {
+        final r = PinRecord.tryParse(await _secure.read(key: _cardKey(c.uid)));
+        if (r != null) cardPins[c.uid] = r;
+      }
+      // Drop the legacy unsalted fast hash; the user sets a new PIN.
+      await _secure.delete(key: 'pin');
     } catch (_) {
       token = null;
     }
@@ -221,25 +245,54 @@ class AppState extends ChangeNotifier {
     await _changed();
   }
 
-  // PIN (local, set at first launch)
-  static String hashPin(String pin) {
-    var h = 0xcbf29ce484222325;
-    for (final b in utf8.encode('eyo:$pin')) {
-      h ^= b;
-      h = (h * 0x100000001b3) & 0x7FFFFFFFFFFFFFFF;
-    }
-    return h.toRadixString(16);
+  // PIN (local, set at first launch). Salted PBKDF2 with attempt lockout.
+  static String _cardKey(String uid) => 'cardpin:$uid';
+
+  bool get hasPin => appPin != null;
+
+  Future<void> _save(String key, PinRecord r) async {
+    try {
+      await _secure.write(key: key, value: r.encode());
+    } catch (_) {}
   }
 
-  bool get hasPin => pinHash != null;
-  bool verifyPin(String pin) => pinHash == hashPin(pin);
+  PinResult verifyPin(String pin) {
+    final r = appPin;
+    if (r == null) return const PinResult.wrong(0);
+    final res = r.verify(pin);
+    unawaited(_save('pinrec', r));
+    return res;
+  }
 
   Future<void> setPin(String pin) async {
-    pinHash = hashPin(pin);
-    try {
-      await _secure.write(key: 'pin', value: pinHash);
-    } catch (_) {}
+    appPin = PinRecord.create(pin);
+    await _save('pinrec', appPin!);
     notifyListeners();
+  }
+
+  bool cardHasPin(String uid) => cardPins.containsKey(uid);
+
+  /// Verifies the customer's PIN for one card. Each card has its own salted
+  /// hash and its own attempt counter.
+  PinResult verifyCardPin(String uid, String pin) {
+    final r = cardPins[uid];
+    if (r == null) return const PinResult.wrong(0);
+    final res = r.verify(pin);
+    unawaited(_save(_cardKey(uid), r));
+    return res;
+  }
+
+  // Session
+  void _handleUnauthorized() {
+    if (token == null) return;
+    token = null;
+    api.token = null;
+    user = {};
+    hasWallet = false;
+    sessionMessage = 'Your session expired. Please sign in again.';
+    unawaited(_secure.delete(key: 'token').catchError((_) {}));
+    navigatorKey.currentState?.popUntil((r) => r.isFirst);
+    unawaited(_changed());
   }
 
   // Auth
@@ -257,6 +310,7 @@ class AppState extends ChangeNotifier {
     ApiResponse r,
     Map<String, dynamic> fallback,
   ) async {
+    sessionMessage = null;
     token = _extractToken(r.data);
     api.token = token;
     final u = r.map['user'] ?? r.map['profile'];
@@ -325,6 +379,7 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> logout() async {
+    sessionMessage = null;
     token = null;
     api.token = null;
     user = {};
@@ -441,7 +496,14 @@ class AppState extends ChangeNotifier {
 
   /// Issues the tapped card. Always works locally; tries the API when live.
   /// Returns a note describing what happened remotely.
-  Future<String> issueCard(String uid, {int startingPurseMinor = 0}) async {
+  Future<String> issueCard(
+    String uid, {
+    required String cardPin,
+    int startingPurseMinor = 0,
+  }) async {
+    if (cardPins.containsKey(uid)) {
+      throw Exception('This card is already issued with a PIN.');
+    }
     var note = 'Card issued on this device.';
     if (!demoMode) {
       try {
@@ -472,6 +534,9 @@ class AppState extends ChangeNotifier {
         ),
       );
     }
+    final rec = PinRecord.create(cardPin);
+    cardPins[uid] = rec;
+    await _save(_cardKey(uid), rec);
     if (startingPurseMinor > 0) ledger.topUp(uid, startingPurseMinor);
     await _log(
       'card',
@@ -510,10 +575,35 @@ class AppState extends ChangeNotifier {
       } catch (_) {
         written = false;
       }
+      // Ledger is authoritative. Flag the card so the mismatch is retried.
+      cardByUid(uid)?.cardStale = !written;
     }
     await _log('offline', 'Offline payment received', amountMinor);
     await _changed();
     return (tx: tx, cardWritten: written);
+  }
+
+  /// Records the outcome of a card write after the ledger changed.
+  Future<void> markCardWrite(String uid, {required bool written}) async {
+    cardByUid(uid)?.cardStale = !written;
+    await _changed();
+  }
+
+  List<IssuedCard> get staleCards => cards.where((c) => c.cardStale).toList();
+
+  /// Rewrites a stale card from the device ledger. The customer must tap the
+  /// same card. Returns true when the card now matches the ledger.
+  Future<bool> refreshCard(String uid) async {
+    final tap = await reader.readCard();
+    if (tap.uid != uid) {
+      throw Exception('That is a different card. Tap card $uid.');
+    }
+    final ok = await reader.writeRecord(
+      uid,
+      CardRecord(ledger.balanceOf(uid), ledger.queue.length).encode(),
+    );
+    await markCardWrite(uid, written: ok);
+    return ok;
   }
 
   // Sync

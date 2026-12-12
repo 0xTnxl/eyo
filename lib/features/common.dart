@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../core/api_client.dart';
+import '../core/pin_security.dart';
 import '../theme/theme.dart';
 import '../widgets/pin_keypad.dart';
 import '../widgets/success_check.dart';
@@ -18,7 +19,7 @@ String errorText(Object e) => e is ApiException
 /// Bottom sheet asking for the local PIN. Returns true when [verify] accepts it.
 Future<bool> confirmPin(
   BuildContext context, {
-  required bool Function(String) verify,
+  required PinResult Function(String) verify,
   String title = 'Enter your PIN',
 }) async {
   final ok = await showModalBottomSheet<bool>(
@@ -36,7 +37,7 @@ Future<bool> confirmPin(
 class _PinSheet extends StatefulWidget {
   const _PinSheet({required this.title, required this.verify});
   final String title;
-  final bool Function(String) verify;
+  final PinResult Function(String) verify;
 
   @override
   State<_PinSheet> createState() => _PinSheetState();
@@ -67,10 +68,11 @@ class _PinSheetState extends State<_PinSheet> {
             const SizedBox(height: 20),
             PinKeypad(
               onCompleted: (pin) {
-                if (widget.verify(pin)) {
+                final r = widget.verify(pin);
+                if (r.ok) {
                   Navigator.pop(context, true);
                 } else {
-                  setState(() => _error = 'Wrong PIN, try again');
+                  setState(() => _error = r.message);
                 }
               },
             ),
